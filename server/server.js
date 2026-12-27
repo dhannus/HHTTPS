@@ -1416,6 +1416,13 @@ function pairwiseSubjectId(userId, clientId, subjectType) {
     .slice(0, 32);
 }
 
+// The client_id that goes into the pairwise subject: the client's own, or for
+// a site that registered again the one it was first known by (see
+// migration-phase-3c-sector-client.sql).
+function subjectClientId(client) {
+  return client.sector_client_id || client.client_id;
+}
+
 // Authorize endpoint: shows consent page or auto-approves with active session
 // COOP-POPUP-ROUTE: the pages a login popup actually renders (the consent
 // screen at authorize, and the approve result) must NOT isolate, or the
@@ -1727,7 +1734,7 @@ app.post('/hhttps/oauth/token', async (req, res) => {
     }, { expiresIn: OAUTH_REFRESH_TTL });
 
     // Frischer Access-Token — dieselben Claims wie im Code-Zweig.
-    const rPairwise = pairwiseSubjectId(rd.ouid, client_id, rClient.subject_type);
+    const rPairwise = pairwiseSubjectId(rd.ouid, subjectClientId(rClient), rClient.subject_type);
     const newAccess = signToken({
       iss:        `https://${RP_ID}`,
       hhttps_iss: `hhttps://${RP_ID}`,
@@ -1803,7 +1810,7 @@ app.post('/hhttps/oauth/token', async (req, res) => {
   }
 
   // Generate pairwise subject ID
-  const pairwiseId = pairwiseSubjectId(claimed.user_id, client_id, client.subject_type);
+  const pairwiseId = pairwiseSubjectId(claimed.user_id, subjectClientId(client), client.subject_type);
 
   // Record the connection (for "my logins" UI later)
   await db.connectedPlatforms.record({
