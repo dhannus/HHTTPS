@@ -23,6 +23,12 @@
 //   POST /hhttps/plugin/dns-check/:clientId → runs the TXT check;
 //        on success + email confirmed + domain match → auto-verify.
 //
+// A site that registers again (plugin deleted and reinstalled) gets a new
+// client_id. Once it has proven the same domain again, it continues with the
+// pairwise subjects of its previous registration, so returning people are
+// recognised. `previous_client_ids` tells the plugin which stored links to
+// take over.
+//
 // Zero-PII stance: stores only what the developer flow already stores
 // (contact e-mail, domain, tokens). No end-user data is involved.
 
@@ -56,6 +62,19 @@ function emailMatchesPlatform(email, homepageUrl) {
   const emailApex = apexDomainFromUrl(at);
   const siteApex  = apexDomainFromUrl(homepageUrl);
   return !!emailApex && !!siteApex && emailApex === siteApex;
+}
+
+/**
+ * Key of the website behind a homepage URL: host without a leading "www."
+ * plus the path. Two subdomains, or two WordPress installs in different
+ * folders, are different sites and must keep different subjects.
+ * Exported for the tests.
+ */
+export function siteKey(homepageUrl) {
+  try {
+    const u = new URL(homepageUrl);
+    return u.host.toLowerCase().replace(/^www\./, '') + u.pathname.replace(/\/+$/, '');
+  } catch { return null; }
 }
 
 function randomToken(len) {
@@ -93,10 +112,32 @@ function rateLimited(ip) {
  * @param app  Express app
  * @param deps { db, sendPlatformRegistrationEmail, BASE_URL }
  *             — pass the SAME instances server.js already imports, so this
- *             module reuses the existing DB pool and mailer.
+ *             module reuses the existing DB pool and mailer. Optional:
+ *             resolveTxt(host) replaces the DNS lookup (tests).
  */
 export function mountWpPluginRegistration(app, deps) {
   const { db, sendPlatformRegistrationEmail, BASE_URL } = deps;
+  const resolveTxt = deps.resolveTxt || ((host) => new Resolver().resolveTxt(host));
+
+  // Continue with the subjects of the site's latest verified registration.
+  // Called only after the client passed all three checks for this domain.
+  async function continuePreviousRegistration(client) {
+    const key = siteKey(client.homepage_url);
+    if (!key) return;
+    const candidates = await db.oauthClients.listVerifiedPluginClients(key.split('/')[0], client.client_id);
+    const previous = candidates.find((c) => siteKey(c.homepage_url) === key);
+    if (!previous) return;
+    const sector = previous.sector_client_id || previous.client_id;
+    if (await db.oauthClients.setSectorClient(client.client_id, sector)) {
+      console.log(`[WP-PLUGIN] ${client.client_id} continues the subjects of ${sector}`);
+    }
+  }
+
+  async function previousClientIds(clientId) {
+    const c = await db.oauthClients.get(clientId);
+    return c?.sector_client_id && c.verification_status === 'verified'
+      ? db.oauthClients.listSameSector(c.client_id, c.sector_client_id) : [];
+  }
 
   // ── POST /hhttps/plugin/register ───────────────────────────────────────
   app.post('/hhttps/plugin/register', async (req, res) => {
@@ -207,7 +248,9 @@ export function mountWpPluginRegistration(app, deps) {
       expected_host:       apex ? `_hhttps-verify.${apex}` : null,
       // The TXT token is only revealed until the client is verified; after
       // that it is no longer needed by the wizard.
-      dns_token: client.verification_status === 'verified' ? null : client.dns_token
+      dns_token: client.verification_status === 'verified' ? null : client.dns_token,
+      // Earlier registrations of this site that issued the same subjects.
+      previous_client_ids: await previousClientIds(client.client_id)
     });
   });
 
@@ -225,10 +268,9 @@ export function mountWpPluginRegistration(app, deps) {
       return res.status(400).json({ error: 'no_apex' });
     }
 
-    const resolver = new Resolver();
     let records = [];
     try {
-      records = await resolver.resolveTxt(`_hhttps-verify.${apex}`);
+      records = await resolveTxt(`_hhttps-verify.${apex}`);
     } catch (err) {
       await db.oauthClients.touchDnsCheck(client.client_id);
       return res.json({
@@ -267,6 +309,8 @@ export function mountWpPluginRegistration(app, deps) {
         && fresh.verification_status !== 'verified'
         && fresh.verification_status !== 'suspended'
         && fresh.verification_status !== 'rejected') {
+      // Before the approval: from then on the client can be used.
+      await continuePreviousRegistration(fresh);
       await db.oauthClients.adminApprove(client.client_id, 'auto:plugin-dns');
       autoVerified = true;
       console.log(`[WP-PLUGIN] auto-verified client ${client.client_id} (email+domain+dns)`);
@@ -276,7 +320,8 @@ export function mountWpPluginRegistration(app, deps) {
       success: true,
       dns_verified: true,
       auto_verified: autoVerified,
-      verification_status: autoVerified ? 'verified' : fresh.verification_status
+      verification_status: autoVerified ? 'verified' : fresh.verification_status,
+      previous_client_ids: await previousClientIds(client.client_id)
     });
   });
 }

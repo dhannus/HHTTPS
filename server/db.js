@@ -436,6 +436,8 @@ export const BOOT_DDL_FILES = [
   { file: 'migration-phase-4b-machine-key-jkt.sql', columns: [['machine_operators', 'key_jkt']] },
   // #31: state/nonce/pkce_challenge were VARCHAR(128); longer client values broke the login.
   { file: 'migration-phase-3a1-authcodes-text.sql', applied: authCodesTextApplied },
+  // A site that registers again keeps its pairwise subjects.
+  { file: 'migration-phase-3c-sector-client.sql', columns: [['oauth_clients', 'sector_client_id']] },
 ];
 
 function bootDdlOf({ file, endMarker }) {
@@ -1030,6 +1032,50 @@ export const oauthClients = {
         WHERE client_id = $1`,
       [clientId, adminUserId]
     );
+  },
+
+  /**
+   * Verified plugin registrations whose homepage contains `host`, newest
+   * first. A coarse prefilter: the caller compares the exact site.
+   */
+  async listVerifiedPluginClients(host, exceptClientId) {
+    const { rows } = await q(
+      `SELECT client_id, sector_client_id, homepage_url FROM oauth_clients
+        WHERE owner_user_id = 'wp-plugin' AND is_active = TRUE
+          AND verification_status = 'verified' AND dns_verified_at IS NOT NULL
+          AND client_id <> $2
+          AND POSITION($1 IN LOWER(homepage_url)) > 0
+        ORDER BY verified_at DESC, created_at DESC`,
+      [host, exceptClientId]
+    );
+    return rows;
+  },
+
+  /**
+   * Let a client issue the pairwise subjects of `sectorClientId`. Only once
+   * and only while nobody has signed in through the client yet, so a subject
+   * a platform already knows never changes. Returns whether it was set.
+   */
+  async setSectorClient(clientId, sectorClientId) {
+    const { rowCount } = await q(
+      `UPDATE oauth_clients SET sector_client_id = $2
+        WHERE client_id = $1 AND sector_client_id IS NULL
+          AND NOT EXISTS (SELECT 1 FROM connected_platforms WHERE client_id = $1)`,
+      [clientId, sectorClientId]
+    );
+    return rowCount === 1;
+  },
+
+  /** The other plugin clients that issue the same subjects as this one. */
+  async listSameSector(clientId, sectorClientId) {
+    const { rows } = await q(
+      `SELECT client_id FROM oauth_clients
+        WHERE owner_user_id = 'wp-plugin' AND client_id <> $1
+          AND (client_id = $2 OR sector_client_id = $2)
+        ORDER BY created_at`,
+      [clientId, sectorClientId]
+    );
+    return rows.map((r) => r.client_id);
   },
 
   /** Admin rejects a pending client. */
